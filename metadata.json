@@ -1,0 +1,6 @@
+{
+  "name": "Jewel Infinite",
+  "description": "Game xếp hình đá quý vô cấp Match-3 với hiệu ứng bùng nổ, băng tuyết, ngọc đặc biệt và chế độ vô tận.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2721 @@
+/**
+ * ============================================================
+ *  JEWEL INFINITE - GAME XẾP HÌNH ĐÁ QUÝ VÔ CẤP
+ *  Tác giả: Trần Phạm Thành
+ *  Nền tảng: React + TypeScript + Tailwind CSS (Single App.tsx)
+ *  Build: Google AI Studio
+ * ============================================================
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+// ============================================================
+// 1. KIỂU DỮ LIỆU & HẰNG SỐ
+// ============================================================
+
+const BOARD_SIZE = 8;
+const STORAGE_KEY = 'jewel_infinite_tpt_v1';
+
+type GemColor = 0 | 1 | 2 | 3 | 4 | 5;
+// 0: Emerald Diamond (Xanh lá)
+// 1: Ruby Cushion (Đỏ)
+// 2: Amber Triangle (Vàng)
+// 3: Sapphire Octagon (Xanh dương)
+// 4: Citrine Hexagon (Vàng chanh)
+// 5: Amethyst Teardrop (Tím)
+
+type SpecialType = 'none' | 'h_line' | 'v_line' | 'bomb' | 'color';
+type GameMode = 'moves' | 'endless';
+type BoosterKey = 'hammer' | 'shuffle' | 'hint';
+type ScreenPhase = 'menu' | 'playing' | 'paused' | 'won' | 'lost';
+
+interface Gem {
+  id: number;
+  color: GemColor;
+  special: SpecialType;
+  popping?: boolean;
+  newlySpawned?: boolean;
+}
+
+interface Cell {
+  r: number;
+  c: number;
+  active: boolean;
+  ice: number; // 0: không băng, 1: băng mỏng, 2: băng dày
+  locked: boolean; // khóa dây xích (mở từ Lv 10+)
+  gem: Gem | null;
+}
+
+interface GoalItem {
+  color: GemColor;
+  target: number;
+  collected: number;
+}
+
+interface LevelConfig {
+  level: number;
+  label: string;
+  maskIndex: number;
+  numColors: number;
+  maxMoves: number;
+  icePositions: Array<{ r: number; c: number; layers: number }>;
+  lockPositions: Array<{ r: number; c: number }>;
+  goals: GoalItem[];
+}
+
+interface SavedData {
+  bestScore: number;
+  highestLevel: number;
+  currentLevel: number;
+  mode: GameMode;
+  soundOn: boolean;
+  boosters: Record<BoosterKey, number>;
+}
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: string;
+  alpha: number;
+  life: number;
+  maxLife: number;
+  gravity: number;
+  rotation: number;
+  vr: number;
+  shape: 'circle' | 'diamond' | 'shard' | 'spark' | 'smoke';
+}
+
+interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  color: string;
+  lineWidth: number;
+}
+
+interface Beam {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  width: number;
+}
+
+interface FloatingText {
+  x: number;
+  y: number;
+  vy: number;
+  text: string;
+  color: string;
+  stroke: string;
+  size: number;
+  life: number;
+  maxLife: number;
+}
+
+interface MatchGroup {
+  color: GemColor;
+  cells: Array<{ r: number; c: number }>;
+  maxH: number;
+  maxV: number;
+  anchor: { r: number; c: number };
+  spawnSpecial: SpecialType;
+}
+
+// ============================================================
+// 2. BẢNG MÀU NGỌC & HÌNH DÁNG BÀN CỜ (ĐẢM BẢO CỘT LIÊN TỤC)
+// ============================================================
+
+const GEM_META: Record<
+  GemColor,
+  { name: string; main: string; light: string; dark: string; particle: string }
+> = {
+  0: { name: 'Ngọc lục bảo', main: '#22c55e', light: '#a7f3d0', dark: '#14532d', particle: '#4ade80' },
+  1: { name: 'Hồng ngọc', main: '#ef4444', light: '#fecaca', dark: '#7f1d1d', particle: '#f87171' },
+  2: { name: 'Hổ phách', main: '#f59e0b', light: '#fef08a', dark: '#78350f', particle: '#fbbf24' },
+  3: { name: 'Lam ngọc', main: '#0ea5e9', light: '#bae6fd', dark: '#0c4a6e', particle: '#38bdf8' },
+  4: { name: 'Chanh vàng', main: '#a3e635', light: '#ecfccb', dark: '#3f6212', particle: '#bef264' },
+  5: { name: 'Thạch anh tím', main: '#d946ef', light: '#f5d0fe', dark: '#701a75', particle: '#e879f9' },
+};
+
+// Mọi mẫu bàn cờ đều đảm bảo ô active theo từng cột là 1 đoạn liên tục
+// để đá rơi mượt tuyệt đối không bao giờ bị kẹt ở ô giữa.
+const BOARD_MASKS: number[][][] = [
+  // 0: Cắt góc giống ảnh mẫu (Octagon mềm)
+  [
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+  ],
+  // 1: Vuông đầy 8x8
+  Array.from({ length: 8 }, () => Array(8).fill(1)),
+  // 2: Bậc thang trên-dưới
+  [
+    [0, 0, 1, 1, 1, 1, 0, 0],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [0, 0, 1, 1, 1, 1, 0, 0],
+  ],
+  // 3: Bậc trên nhẹ + vát đáy
+  [
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [0, 0, 1, 1, 1, 1, 0, 0],
+  ],
+  // 4: Lâu đài trên đỉnh
+  [
+    [0, 1, 1, 0, 0, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+  ],
+  // 5: Vòm cung phía trên
+  [
+    [0, 0, 1, 1, 1, 1, 0, 0],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+  ],
+  // 6: Cắt góc đôi đáy
+  [
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+    [0, 0, 1, 1, 1, 1, 0, 0],
+  ],
+  // 7: Cánh chim
+  [
+    [1, 1, 0, 1, 1, 0, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 0],
+  ],
+];
+
+// ============================================================
+// 3. TIỆN ÍCH SINH SỐ NGẪU NHIÊN THEO SEED & LEVEL VÔ CẤP
+// ============================================================
+
+let nextGemId = 1;
+
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function formatLevelLabel(level: number): string {
+  const safe = Math.max(1, Math.floor(level));
+  const world = Math.floor((safe - 1) / 30) + 1;
+  const stage = ((safe - 1) % 30) + 1;
+  return `${world}-${stage}`;
+}
+
+function randColor(numColors: number): GemColor {
+  return Math.floor(Math.random() * numColors) as GemColor;
+}
+
+function createGem(color: GemColor, special: SpecialType = 'none', newlySpawned = false): Gem {
+  return { id: nextGemId++, color, special, popping: false, newlySpawned };
+}
+
+function generateLevelConfig(level: number): LevelConfig {
+  const rand = createSeededRandom(level * 9301 + 49297);
+  const maskIndex = (level === 1 ? 0 : level === 21 ? 0 : Math.floor(rand() * BOARD_MASKS.length)) % BOARD_MASKS.length;
+  const mask = BOARD_MASKS[maskIndex];
+  const activeCells: Array<{ r: number; c: number }> = [];
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      if (mask[r][c] === 1) activeCells.push({ r, c });
+    }
+  }
+
+  // Số màu tăng dần tới tối đa 6 màu giống ảnh
+  const numColors = level <= 2 ? 5 : 6;
+
+  // Số ô băng (kính bạc) tăng dần theo level, tối đa hợp lý
+  const targetIceCount = Math.min(
+    activeCells.length - 10,
+    Math.max(5, Math.floor(6 + level * 0.9 + Math.sin(level * 0.7) * 3))
+  );
+
+  // Bố trí băng ưu tiên phần đáy/giữa đối xứng hoặc cụm đẹp giống ảnh mẫu
+  const iceMap = new Map<string, number>();
+  const styleRoll = level % 3;
+  let candidates = [...activeCells];
+  if (styleRoll === 0) {
+    // Ưu tiên phía dưới/góc dưới phải
+    candidates.sort((a, b) => b.r * 2 + b.c - (a.r * 2 + a.c) + (rand() - 0.5) * 4);
+  } else if (styleRoll === 1) {
+    // Ưu tiên trung tâm
+    candidates.sort((a, b) => {
+      const da = Math.abs(a.r - 3.5) + Math.abs(a.c - 3.5);
+      const db = Math.abs(b.r - 3.5) + Math.abs(b.c - 3.5);
+      return da - db + (rand() - 0.5) * 2.5;
+    });
+  } else {
+    // Trộn đối xứng ngẫu nhiên
+    candidates.sort(() => rand() - 0.5);
+  }
+
+  const doubleLayerChance = level < 4 ? 0 : Math.min(0.65, 0.14 + (level - 4) * 0.028);
+  const icePositions: Array<{ r: number; c: number; layers: number }> = [];
+  for (let i = 0; i < Math.min(targetIceCount, candidates.length); i++) {
+    const p = candidates[i];
+    const key = `${p.r},${p.c}`;
+    if (!iceMap.has(key)) {
+      const layers = rand() < doubleLayerChance ? 2 : 1;
+      iceMap.set(key, layers);
+      icePositions.push({ r: p.r, c: p.c, layers });
+    }
+  }
+
+  // Khóa dây xích xuất hiện nhẹ từ level 10+
+  const lockPositions: Array<{ r: number; c: number }> = [];
+  if (level >= 10) {
+    const lockCount = Math.min(10, Math.floor((level - 8) * 0.45) + 1);
+    const lockPool = [...activeCells].filter((p) => p.r >= 2 && p.r <= 6).sort(() => rand() - 0.5);
+    for (let i = 0; i < Math.min(lockCount, lockPool.length); i++) {
+      lockPositions.push(lockPool[i]);
+    }
+  }
+
+  // 4 mục tiêu đá quý trên thanh trên (tương tự hàng ngọc trên cùng trong ảnh)
+  const palette: GemColor[] = Array.from({ length: numColors }, (_, i) => i as GemColor);
+  for (let i = palette.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [palette[i], palette[j]] = [palette[j], palette[i]];
+  }
+  const chosenColors = palette.slice(0, 4);
+  const baseGoal = Math.min(48, Math.floor(8 + Math.sqrt(level) * 3.8));
+  const goals: GoalItem[] = chosenColors.map((col, idx) => ({
+    color: col,
+    target: baseGoal + (idx === 0 ? 2 : idx === 3 ? -1 : 0),
+    collected: 0,
+  }));
+
+  // Số lượt đi cân bằng theo khối lượng băng & mục tiêu
+  const totalIceLayers = icePositions.reduce((sum, x) => sum + x.layers, 0);
+  const maxMoves = Math.max(
+    18,
+    Math.min(46, Math.round(16 + totalIceLayers * 0.45 + goals.length * 2.2 + (level < 6 ? 6 : 2)))
+  );
+
+  return {
+    level,
+    label: formatLevelLabel(level),
+    maskIndex,
+    numColors,
+    maxMoves,
+    icePositions,
+    lockPositions,
+    goals,
+  };
+}
+
+function cloneBoard(board: Cell[][]): Cell[][] {
+  return board.map((row) =>
+    row.map((cell) => ({
+      ...cell,
+      gem: cell.gem ? { ...cell.gem } : null,
+    }))
+  );
+}
+
+function isAdjacent(a: { r: number; c: number }, b: { r: number; c: number }): boolean {
+  return Math.abs(a.r - b.r) + Math.abs(a.c - b.c) === 1;
+}
+
+function findRawRuns(board: Cell[][]): {
+  runs: Array<{ color: GemColor; orientation: 'h' | 'v'; cells: Array<{ r: number; c: number }> }>;
+} {
+  const runs: Array<{ color: GemColor; orientation: 'h' | 'v'; cells: Array<{ r: number; c: number }> }> = [];
+
+  // Quét ngang
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    let c = 0;
+    while (c < BOARD_SIZE) {
+      const cell = board[r][c];
+      if (!cell.active || !cell.gem || cell.gem.special === 'color') {
+        c++;
+        continue;
+      }
+      const color = cell.gem.color;
+      let end = c + 1;
+      while (
+        end < BOARD_SIZE &&
+        board[r][end].active &&
+        board[r][end].gem &&
+        board[r][end].gem!.special !== 'color' &&
+        board[r][end].gem!.color === color
+      ) {
+        end++;
+      }
+      if (end - c >= 3) {
+        const cells = [];
+        for (let cc = c; cc < end; cc++) cells.push({ r, c: cc });
+        runs.push({ color, orientation: 'h', cells });
+      }
+      c = end;
+    }
+  }
+
+  // Quét dọc
+  for (let c = 0; c < BOARD_SIZE; c++) {
+    let r = 0;
+    while (r < BOARD_SIZE) {
+      const cell = board[r][c];
+      if (!cell.active || !cell.gem || cell.gem.special === 'color') {
+        r++;
+        continue;
+      }
+      const color = cell.gem.color;
+      let end = r + 1;
+      while (
+        end < BOARD_SIZE &&
+        board[end][c].active &&
+        board[end][c].gem &&
+        board[end][c].gem!.special !== 'color' &&
+        board[end][c].gem!.color === color
+      ) {
+        end++;
+      }
+      if (end - r >= 3) {
+        const cells = [];
+        for (let rr = r; rr < end; rr++) cells.push({ r: rr, c });
+        runs.push({ color, orientation: 'v', cells });
+      }
+      r = end;
+    }
+  }
+
+  return { runs };
+}
+
+function findMatchGroups(
+  board: Cell[][],
+  preferredAnchors: Array<{ r: number; c: number }> = []
+): MatchGroup[] {
+  const { runs } = findRawRuns(board);
+  if (runs.length === 0) return [];
+
+  // Gom các đường ngang/dọc giao nhau cùng màu thành từng cụm MatchGroup
+  const visited = new Array(runs.length).fill(false);
+  const groups: MatchGroup[] = [];
+
+  for (let i = 0; i < runs.length; i++) {
+    if (visited[i]) continue;
+    visited[i] = true;
+    const queue = [i];
+    const cluster = [runs[i]];
+    const color = runs[i].color;
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const curKeys = new Set(runs[cur].cells.map((p) => `${p.r},${p.c}`));
+      for (let j = 0; j < runs.length; j++) {
+        if (visited[j] || runs[j].color !== color) continue;
+        if (runs[j].cells.some((p) => curKeys.has(`${p.r},${p.c}`))) {
+          visited[j] = true;
+          queue.push(j);
+          cluster.push(runs[j]);
+        }
+      }
+    }
+
+    const cellMap = new Map<string, { r: number; c: number }>();
+    let maxH = 0;
+    let maxV = 0;
+    for (const rItem of cluster) {
+      if (rItem.orientation === 'h') maxH = Math.max(maxH, rItem.cells.length);
+      if (rItem.orientation === 'v') maxV = Math.max(maxV, rItem.cells.length);
+      for (const p of rItem.cells) {
+        cellMap.set(`${p.r},${p.c}`, p);
+      }
+    }
+    const cells = Array.from(cellMap.values());
+
+    let spawnSpecial: SpecialType = 'none';
+    if (maxH >= 5 || maxV >= 5) {
+      spawnSpecial = 'color';
+    } else if (maxH >= 3 && maxV >= 3) {
+      spawnSpecial = 'bomb';
+    } else if (maxH === 4) {
+      spawnSpecial = 'h_line';
+    } else if (maxV === 4) {
+      spawnSpecial = 'v_line';
+    }
+
+    // Xác định ô sinh ngọc đặc biệt (ưu tiên ô người chơi vừa kéo)
+    let anchor = cells[Math.floor(cells.length / 2)];
+    for (const pref of preferredAnchors) {
+      if (cellMap.has(`${pref.r},${pref.c}`)) {
+        anchor = pref;
+        break;
+      }
+    }
+
+    groups.push({ color, cells, maxH, maxV, anchor, spawnSpecial });
+  }
+
+  return groups;
+}
+
+function findValidMove(
+  board: Cell[][]
+): { a: { r: number; c: number }; b: { r: number; c: number } } | null {
+  const dirs = [
+    [0, 1],
+    [1, 0],
+  ];
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const ca = board[r][c];
+      if (!ca.active || !ca.gem || ca.locked) continue;
+      for (const [dr, dc] of dirs) {
+        const nr = r + dr;
+        const nc = c + dc;
+        if (nr >= BOARD_SIZE || nc >= BOARD_SIZE) continue;
+        const cb = board[nr][nc];
+        if (!cb.active || !cb.gem || cb.locked) continue;
+
+        // Swap với ngọc cầu vồng hoặc 2 đặc biệt luôn hợp lệ
+        if (
+          ca.gem.special === 'color' ||
+          cb.gem.special === 'color' ||
+          (ca.gem.special !== 'none' && cb.gem.special !== 'none')
+        ) {
+          return { a: { r, c }, b: { r: nr, c: nc } };
+        }
+
+        // Thử swap
+        const temp = ca.gem;
+        ca.gem = cb.gem;
+        cb.gem = temp;
+        const hasMatch = findRawRuns(board).runs.length > 0;
+        cb.gem = ca.gem;
+        ca.gem = temp;
+        if (hasMatch) {
+          return { a: { r, c }, b: { r: nr, c: nc } };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function buildInitialBoard(config: LevelConfig): Cell[][] {
+  const mask = BOARD_MASKS[config.maskIndex];
+  const iceLookup = new Map<string, number>();
+  config.icePositions.forEach((p) => iceLookup.set(`${p.r},${p.c}`, p.layers));
+  const lockLookup = new Set<string>(config.lockPositions.map((p) => `${p.r},${p.c}`));
+
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const board: Cell[][] = [];
+    for (let r = 0; r < BOARD_SIZE; r++) {
+      const row: Cell[] = [];
+      for (let c = 0; c < BOARD_SIZE; c++) {
+        const active = mask[r][c] === 1;
+        if (!active) {
+          row.push({ r, c, active: false, ice: 0, locked: false, gem: null });
+          continue;
+        }
+        // Chọn màu không tạo 3 liên tiếp ngay từ đầu
+        const forbidden = new Set<GemColor>();
+        if (
+          c >= 2 &&
+          row[c - 1].gem &&
+          row[c - 2].gem &&
+          row[c - 1].gem!.color === row[c - 2].gem!.color
+        ) {
+          forbidden.add(row[c - 1].gem!.color);
+        }
+        if (
+          r >= 2 &&
+          board[r - 1][c].gem &&
+          board[r - 2][c].gem &&
+          board[r - 1][c].gem!.color === board[r - 2][c].gem!.color
+        ) {
+          forbidden.add(board[r - 1][c].gem!.color);
+        }
+        const options: GemColor[] = [];
+        for (let k = 0; k < config.numColors; k++) {
+          if (!forbidden.has(k as GemColor)) options.push(k as GemColor);
+        }
+        const chosen =
+          options.length > 0
+            ? options[Math.floor(Math.random() * options.length)]
+            : randColor(config.numColors);
+
+        row.push({
+          r,
+          c,
+          active: true,
+          ice: iceLookup.get(`${r},${c}`) ?? 0,
+          locked: lockLookup.has(`${r},${c}`),
+          gem: createGem(chosen),
+        });
+      }
+      board.push(row);
+    }
+
+    if (findValidMove(board)) {
+      return board;
+    }
+  }
+
+  // Fallback chắc chắn có nước đi: đặt 1 viên cầu vồng
+  const fallback = BOARD_MASKS[config.maskIndex].map((row, r) =>
+    row.map((v, c) => ({
+      r,
+      c,
+      active: v === 1,
+      ice: iceLookup.get(`${r},${c}`) ?? 0,
+      locked: lockLookup.has(`${r},${c}`),
+      gem: v === 1 ? createGem(randColor(config.numColors)) : null,
+    }))
+  );
+  for (let r = 2; r < 6; r++) {
+    for (let c = 2; c < 6; c++) {
+      if (fallback[r][c].active && !fallback[r][c].locked && fallback[r][c].gem) {
+        fallback[r][c].gem!.special = 'color';
+        return fallback;
+      }
+    }
+  }
+  return fallback;
+}
+
+function getMostCommonColor(board: Cell[][]): GemColor {
+  const counts = [0, 0, 0, 0, 0, 0];
+  for (let r = 0; r < BOARD_SIZE; r++) {
+    for (let c = 0; c < BOARD_SIZE; c++) {
+      const g = board[r][c].gem;
+      if (board[r][c].active && g && g.special !== 'color') {
+        counts[g.color]++;
+      }
+    }
+  }
+  let best: GemColor = 0;
+  for (let i = 1; i < 6; i++) {
+    if (counts[i] > counts[best]) best = i as GemColor;
+  }
+  return best;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function loadSavedData(): SavedData {
+  const fallback: SavedData = {
+    bestScore: 0,
+    highestLevel: 1,
+    currentLevel: 1,
+    mode: 'moves',
+    soundOn: true,
+    boosters: { hammer: 3, shuffle: 3, hint: 5 },
+  };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedData>;
+    return {
+      bestScore: typeof parsed.bestScore === 'number' ? parsed.bestScore : 0,
+      highestLevel: typeof parsed.highestLevel === 'number' ? Math.max(1, parsed.highestLevel) : 1,
+      currentLevel: typeof parsed.currentLevel === 'number' ? Math.max(1, parsed.currentLevel) : 1,
+      mode: parsed.mode === 'endless' ? 'endless' : 'moves',
+      soundOn: typeof parsed.soundOn === 'boolean' ? parsed.soundOn : true,
+      boosters: {
+        hammer: typeof parsed.boosters?.hammer === 'number' ? parsed.boosters.hammer : 3,
+        shuffle: typeof parsed.boosters?.shuffle === 'number' ? parsed.boosters.shuffle : 3,
+        hint: typeof parsed.boosters?.hint === 'number' ? parsed.boosters.hint : 5,
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+// ============================================================
+// 4. BỘ ÂM THANH TỔNG HỢP WEB AUDIO API (KHÔNG CẦN FILE MP3)
+// ============================================================
+
+class SynthSFX {
+  private ctx: AudioContext | null = null;
+  public enabled = true;
+
+  public unlock() {
+    if (!this.enabled) return;
+    try {
+      if (!this.ctx) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) this.ctx = new AudioCtx();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+    } catch {
+      // Ignore audio errors in restricted browsers
+    }
+  }
+
+  private tone(
+    freq: number,
+    duration: number,
+    type: OscillatorType = 'sine',
+    volume = 0.08,
+    endFreq?: number,
+    delay = 0
+  ) {
+    if (!this.enabled || !this.ctx) return;
+    try {
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (endFreq !== undefined) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), now + duration);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(volume, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch {
+      // Safe fail
+    }
+  }
+
+  private noise(duration: number, volume = 0.07, filterFreq = 1800) {
+    if (!this.enabled || !this.ctx) return;
+    try {
+      const sampleRate = this.ctx.sampleRate;
+      const buffer = this.ctx.createBuffer(1, Math.floor(sampleRate * duration), sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = filterFreq;
+      filter.Q.value = 1.2;
+      const gain = this.ctx.createGain();
+      const now = this.ctx.currentTime;
+      gain.gain.setValueAtTime(volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.ctx.destination);
+      src.start(now);
+      src.stop(now + duration + 0.02);
+    } catch {
+      // Safe fail
+    }
+  }
+
+  public swap() {
+    this.tone(360, 0.08, 'triangle', 0.055, 520);
+  }
+
+  public invalid() {
+    this.tone(210, 0.1, 'sawtooth', 0.04, 150);
+    this.tone(175, 0.12, 'sawtooth', 0.04, 120, 0.09);
+  }
+
+  public match(combo: number) {
+    const scale = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.5];
+    const base = scale[Math.min(combo - 1, scale.length - 1)];
+    this.tone(base, 0.16, 'triangle', 0.09, base * 1.15);
+    this.tone(base * 1.5, 0.14, 'sine', 0.05, undefined, 0.03);
+  }
+
+  public ice() {
+    this.noise(0.11, 0.08, 3400);
+    this.tone(1800, 0.06, 'sine', 0.04, 2400);
+  }
+
+  public bomb() {
+    this.noise(0.32, 0.14, 320);
+    this.tone(140, 0.28, 'sine', 0.13, 38);
+  }
+
+  public laser() {
+    this.tone(980, 0.18, 'sawtooth', 0.06, 260);
+    this.noise(0.15, 0.06, 2200);
+  }
+
+  public rainbow() {
+    [523, 659, 784, 1046, 1318, 1568].forEach((f, idx) => {
+      this.tone(f, 0.22, 'sine', 0.06, f * 1.04, idx * 0.035);
+    });
+  }
+
+  public win() {
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+      this.tone(f, 0.34, 'triangle', 0.09, f * 1.02, i * 0.11);
+    });
+  }
+
+  public lose() {
+    [392, 349.23, 311.13, 261.63].forEach((f, i) => {
+      this.tone(f, 0.28, 'triangle', 0.08, f * 0.96, i * 0.13);
+    });
+  }
+}
+
+// ============================================================
+// 5. VẼ VECTOR ĐÁ QUÝ SẮC NÉT (6 MÀU & 6 HÌNH DÁNG GIỐNG ẢNH)
+// ============================================================
+
+const GemSVG: React.FC<{ color: GemColor; special: SpecialType; uid: string }> = React.memo(
+  ({ color, special, uid }) => {
+    if (special === 'color') {
+      return (
+        <svg viewBox="0 0 100 100" className="h-full w-full drop-shadow-[0_3px_6px_rgba(0,0,0,0.55)]">
+          <defs>
+            <radialGradient id={`rb-${uid}`} cx="38%" cy="32%" r="65%">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="28%" stopColor="#fde047" />
+              <stop offset="56%" stopColor="#ec4899" />
+              <stop offset="82%" stopColor="#3b82f6" />
+              <stop offset="100%" stopColor="#1e1b4b" />
+            </radialGradient>
+          </defs>
+          <polygon
+            points="50,6 62,36 94,38 69,58 78,90 50,72 22,90 31,58 6,38 38,36"
+            fill={`url(#rb-${uid})`}
+            stroke="#fef9c3"
+            strokeWidth="3.5"
+            strokeLinejoin="round"
+          />
+          <circle cx="50" cy="50" r="17" fill="#ffffff" fillOpacity="0.88" />
+          <circle cx="44" cy="43" r="6" fill="#fef08a" />
+          <path d="M50 20 L56 44 L80 50 L56 56 L50 80 L44 56 L20 50 L44 44 Z" fill="#fff" fillOpacity="0.35" />
+        </svg>
+      );
+    }
+
+    const m = GEM_META[color];
+    const gOuter = `go-${uid}-${color}`;
+    const gInner = `gi-${uid}-${color}`;
+
+    return (
+      <svg viewBox="0 0 100 100" className="h-full w-full drop-shadow-[0_3px_4px_rgba(0,0,0,0.55)]">
+        <defs>
+          <linearGradient id={gOuter} x1="15%" y1="5%" x2="85%" y2="95%">
+            <stop offset="0%" stopColor={m.light} />
+            <stop offset="40%" stopColor={m.main} />
+            <stop offset="100%" stopColor={m.dark} />
+          </linearGradient>
+          <linearGradient id={gInner} x1="20%" y1="15%" x2="80%" y2="85%">
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.72" />
+            <stop offset="45%" stopColor={m.main} stopOpacity="0.9" />
+            <stop offset="100%" stopColor={m.dark} stopOpacity="0.85" />
+          </linearGradient>
+        </defs>
+
+        {/* Hình 0: Xanh lá — Hình thoi */}
+        {color === 0 && (
+          <g>
+            <polygon points="50,6 92,50 50,94 8,50" fill={`url(#${gOuter})`} stroke="#bbf7d0" strokeWidth="2.5" strokeLinejoin="round" />
+            <polygon points="50,23 75,50 50,77 25,50" fill={`url(#${gInner})`} stroke={m.dark} strokeWidth="1.5" strokeOpacity="0.45" />
+            <polygon points="50,6 75,50 50,23" fill="#fff" fillOpacity="0.36" />
+            <polygon points="50,6 25,50 8,50" fill="#fff" fillOpacity="0.22" />
+            <polygon points="50,94 75,50 92,50" fill="#000" fillOpacity="0.24" />
+            <circle cx="38" cy="34" r="5" fill="#fff" fillOpacity="0.82" />
+          </g>
+        )}
+
+        {/* Hình 1: Đỏ — Vuông đệm bo góc (Ruby Cushion) */}
+        {color === 1 && (
+          <g>
+            <rect x="11" y="11" width="78" height="78" rx="18" fill={`url(#${gOuter})`} stroke="#fecaca" strokeWidth="2.5" />
+            <rect x="24" y="24" width="52" height="52" rx="11" fill={`url(#${gInner})`} stroke={m.dark} strokeWidth="1.5" strokeOpacity="0.45" />
+            <path d="M16 27 Q20 15 32 14 L70 14 L62 25 L26 25 Z" fill="#fff" fillOpacity="0.4" />
+            <path d="M24 76 L76 76 L86 85 Q78 89 68 89 L32 89 Q22 89 15 84 Z" fill="#000" fillOpacity="0.28" />
+            <ellipse cx="36" cy="33" rx="8" ry="4.5" transform="rotate(-24 36 33)" fill="#fff" fillOpacity="0.82" />
+          </g>
+        )}
+
+        {/* Hình 2: Vàng cam — Tam giác ngược */}
+        {color === 2 && (
+          <g>
+            <polygon points="10,16 90,16 50,92" fill={`url(#${gOuter})`} stroke="#fef08a" strokeWidth="2.8" strokeLinejoin="round" />
+            <polygon points="24,26 76,26 50,74" fill={`url(#${gInner})`} stroke={m.dark} strokeWidth="1.5" strokeOpacity="0.45" />
+            <polygon points="10,16 90,16 76,26 24,26" fill="#fff" fillOpacity="0.46" />
+            <polygon points="90,16 50,92 50,74 76,26" fill="#000" fillOpacity="0.25" />
+            <ellipse cx="38" cy="32" rx="9" ry="4" fill="#fff" fillOpacity="0.85" />
+          </g>
+        )}
+
+        {/* Hình 3: Xanh dương — Bát giác tròn (Sapphire) */}
+        {color === 3 && (
+          <g>
+            <polygon
+              points="31,9 69,9 91,31 91,69 69,91 31,91 9,69 9,31"
+              fill={`url(#${gOuter})`}
+              stroke="#e0f2fe"
+              strokeWidth="2.6"
+              strokeLinejoin="round"
+            />
+            <polygon
+              points="36,24 64,24 76,36 76,64 64,76 36,76 24,64 24,36"
+              fill={`url(#${gInner})`}
+              stroke={m.dark}
+              strokeWidth="1.5"
+              strokeOpacity="0.4"
+            />
+            <polygon points="31,9 69,9 64,24 36,24" fill="#fff" fillOpacity="0.44" />
+            <polygon points="91,31 91,69 76,64 76,36" fill="#000" fillOpacity="0.22" />
+            <rect x="33" y="29" width="22" height="9" rx="4.5" fill="#fff" fillOpacity="0.72" />
+          </g>
+        )}
+
+        {/* Hình 4: Vàng chanh — Lục giác đứng */}
+        {color === 4 && (
+          <g>
+            <polygon
+              points="50,7 87,28 87,72 50,93 13,72 13,28"
+              fill={`url(#${gOuter})`}
+              stroke="#f7fee7"
+              strokeWidth="2.6"
+              strokeLinejoin="round"
+            />
+            <polygon
+              points="50,23 73,36 73,64 50,77 27,64 27,36"
+              fill={`url(#${gInner})`}
+              stroke={m.dark}
+              strokeWidth="1.5"
+              strokeOpacity="0.4"
+            />
+            <polygon points="50,7 87,28 73,36 50,23" fill="#fff" fillOpacity="0.38" />
+            <polygon points="50,7 13,28 27,36 50,23" fill="#fff" fillOpacity="0.52" />
+            <polygon points="50,93 87,72 73,64 50,77" fill="#000" fillOpacity="0.25" />
+            <circle cx="40" cy="36" r="5" fill="#fff" fillOpacity="0.86" />
+          </g>
+        )}
+
+        {/* Hình 5: Tím — Giọt nước (Amethyst Drop) */}
+        {color === 5 && (
+          <g>
+            <path
+              d="M50,7 C62,25 87,44 87,64 C87,82 70,93 50,93 C30,93 13,82 13,64 C13,44 38,25 50,7 Z"
+              fill={`url(#${gOuter})`}
+              stroke="#fae8ff"
+              strokeWidth="2.6"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M50,25 C59,39 72,51 72,64 C72,74 62,81 50,81 C38,81 28,74 28,64 C28,51 41,39 50,25 Z"
+              fill={`url(#${gInner})`}
+              stroke={m.dark}
+              strokeWidth="1.5"
+              strokeOpacity="0.35"
+            />
+            <ellipse cx="38" cy="52" rx="6.5" ry="12" transform="rotate(18 38 52)" fill="#fff" fillOpacity="0.65" />
+            <circle cx="48" cy="24" r="3.5" fill="#fff" fillOpacity="0.9" />
+          </g>
+        )}
+
+        {/* Hiệu ứng ngọc đặc biệt */}
+        {special === 'h_line' && (
+          <g>
+            <rect x="4" y="42" width="92" height="16" rx="8" fill="#fef08a" fillOpacity="0.36" stroke="#ffffff" strokeWidth="2.5" />
+            <polygon points="10,50 26,38 26,62" fill="#ffffff" />
+            <polygon points="90,50 74,38 74,62" fill="#ffffff" />
+          </g>
+        )}
+        {special === 'v_line' && (
+          <g>
+            <rect x="42" y="4" width="16" height="92" rx="8" fill="#fef08a" fillOpacity="0.36" stroke="#ffffff" strokeWidth="2.5" />
+            <polygon points="50,10 38,26 62,26" fill="#ffffff" />
+            <polygon points="50,90 38,74 62,74" fill="#ffffff" />
+          </g>
+        )}
+        {special === 'bomb' && (
+          <g>
+            <circle
+              cx="50"
+              cy="50"
+              r="42"
+              fill="none"
+              stroke="#fef08a"
+              strokeWidth="5"
+              strokeDasharray="10 6"
+            />
+            <circle cx="50" cy="50" r="35" fill="#fef08a" fillOpacity="0.18" stroke="#ffffff" strokeWidth="2" />
+            <circle cx="50" cy="10" r="6" fill="#fb923c" stroke="#fff" strokeWidth="2" />
+          </g>
+        )}
+      </svg>
+    );
+  }
+);
+
+// ============================================================
+// 6. COMPONENT CHÍNH
+// ============================================================
+
+export default function App() {
+  const initialSave = useMemo(() => loadSavedData(), []);
+
+  const [level, setLevel] = useState<number>(initialSave.currentLevel);
+  const [highestLevel, setHighestLevel] = useState<number>(initialSave.highestLevel);
+  const [bestScore, setBestScore] = useState<number>(initialSave.bestScore);
+  const [score, setScore] = useState<number>(0);
+  const [mode, setMode] = useState<GameMode>(initialSave.mode);
+  const [soundOn, setSoundOn] = useState<boolean>(initialSave.soundOn);
+  const [boosters, setBoosters] = useState<Record<BoosterKey, number>>(initialSave.boosters);
+
+  const [config, setConfig] = useState<LevelConfig>(() => generateLevelConfig(initialSave.currentLevel));
+  const [board, setBoard] = useState<Cell[][]>(() => buildInitialBoard(generateLevelConfig(initialSave.currentLevel)));
+  const [goals, setGoals] = useState<GoalItem[]>(() => config.goals.map((g) => ({ ...g })));
+  const [movesLeft, setMovesLeft] = useState<number>(() => config.maxMoves);
+  const [phase, setPhase] = useState<ScreenPhase>('playing');
+
+  const [selected, setSelected] = useState<{ r: number; c: number } | null>(null);
+  const [hintCells, setHintCells] = useState<Array<{ r: number; c: number }>>([]);
+  const [activeBooster, setActiveBooster] = useState<BoosterKey | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [comboBanner, setComboBanner] = useState<string | null>(null);
+  const [jumpInput, setJumpInput] = useState<string>(String(initialSave.currentLevel));
+  const [showLevelPicker, setShowLevelPicker] = useState<boolean>(false);
+
+  const busyRef = useRef<boolean>(false);
+  const runTokenRef = useRef<number>(0);
+  const boardRef = useRef<Cell[][]>(board);
+  const goalsRef = useRef<GoalItem[]>(goals);
+  const movesRef = useRef<number>(movesLeft);
+  const scoreRef = useRef<number>(score);
+  const configRef = useRef<LevelConfig>(config);
+  const phaseRef = useRef<ScreenPhase>(phase);
+  const modeRef = useRef<GameMode>(mode);
+
+  const boardWrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pointerStartRef = useRef<{ r: number; c: number; x: number; y: number; swapped: boolean } | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const comboTimerRef = useRef<number | null>(null);
+
+  const sfxRef = useRef<SynthSFX | null>(null);
+  if (!sfxRef.current) sfxRef.current = new SynthSFX();
+
+  // Dữ liệu hiệu ứng Canvas (không gây re-render React)
+  const particlesRef = useRef<Particle[]>([]);
+  const shockwavesRef = useRef<Shockwave[]>([]);
+  const beamsRef = useRef<Beam[]>([]);
+  const textsRef = useRef<FloatingText[]>([]);
+  const shakeRef = useRef<number>(0);
+
+  // Đồng bộ refs
+  useEffect(() => {
+    boardRef.current = board;
+  }, [board]);
+  useEffect(() => {
+    goalsRef.current = goals;
+  }, [goals]);
+  useEffect(() => {
+    movesRef.current = movesLeft;
+  }, [movesLeft]);
+  useEffect(() => {
+    scoreRef.current = score;
+  }, [score]);
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+  useEffect(() => {
+    if (sfxRef.current) sfxRef.current.enabled = soundOn;
+  }, [soundOn]);
+
+  // Lưu tự động vào localStorage
+  useEffect(() => {
+    try {
+      const payload: SavedData = {
+        bestScore,
+        highestLevel,
+        currentLevel: level,
+        mode,
+        soundOn,
+        boosters,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage error
+    }
+  }, [bestScore, highestLevel, level, mode, soundOn, boosters]);
+
+  // Thông báo nhanh
+  const showToast = useCallback((msg: string, duration = 1500) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), duration);
+  }, []);
+
+  const showComboBanner = useCallback((msg: string) => {
+    setComboBanner(msg);
+    if (comboTimerRef.current) window.clearTimeout(comboTimerRef.current);
+    comboTimerRef.current = window.setTimeout(() => setComboBanner(null), 1000);
+  }, []);
+
+  // Hẹn giờ gợi ý tự động nếu đứng yên > 4.5s
+  const resetIdleHint = useCallback(() => {
+    if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    setHintCells([]);
+    idleTimerRef.current = window.setTimeout(() => {
+      if (phaseRef.current !== 'playing' || busyRef.current) return;
+      const mv = findValidMove(boardRef.current);
+      if (mv) {
+        setHintCells([mv.a, mv.b]);
+      }
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    if (phase === 'playing') {
+      resetIdleHint();
+    } else if (idleTimerRef.current) {
+      window.clearTimeout(idleTimerRef.current);
+    }
+    return () => {
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    };
+  }, [phase, resetIdleHint]);
+
+  // ============================================================
+  // 7. VÒNG LẶP CANVAS VẼ VỤ NỔ, TIA SÉT, MẢNH VỠ & SỐ BAY
+  // ============================================================
+
+  const cellToCanvas = useCallback((r: number, c: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0, cell: 40 };
+    const cw = canvas.clientWidth;
+    const boardPx = cw / 1.36;
+    const origin = (cw * 0.18) / 1.36;
+    const cellPx = boardPx / BOARD_SIZE;
+    return {
+      x: origin + (c + 0.5) * cellPx,
+      y: origin + (r + 0.5) * cellPx,
+      cell: cellPx,
+    };
+  }, []);
+
+  const spawnExplosion = useCallback(
+    (r: number, c: number, color: string, power: 'normal' | 'ice' | 'bomb' | 'line' = 'normal') => {
+      const { x, y, cell } = cellToCanvas(r, c);
+      if (cell <= 0) return;
+
+      const count = power === 'bomb' ? 32 : power === 'line' ? 18 : power === 'ice' ? 14 : 11;
+
+      // Vòng sáng & khói lửa vàng rực giống ảnh mẫu
+      if (power === 'bomb' || power === 'normal') {
+        shockwavesRef.current.push({
+          x,
+          y,
+          radius: cell * 0.18,
+          maxRadius: cell * (power === 'bomb' ? 2.4 : 1.15),
+          alpha: power === 'bomb' ? 0.95 : 0.72,
+          color: power === 'bomb' ? '#fef08a' : color,
+          lineWidth: power === 'bomb' ? 5 : 2.8,
+        });
+
+        const smokeCount = power === 'bomb' ? 9 : 3;
+        for (let i = 0; i < smokeCount; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = (Math.random() * 0.9 + 0.2) * (power === 'bomb' ? 1.8 : 0.9);
+          particlesRef.current.push({
+            x: x + Math.cos(ang) * cell * 0.18,
+            y: y + Math.sin(ang) * cell * 0.18,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd - 0.5,
+            size: cell * (power === 'bomb' ? 0.58 : 0.36) * (0.8 + Math.random() * 0.5),
+            color: i % 2 === 0 ? '#fef9c3' : '#fdba74',
+            alpha: power === 'bomb' ? 0.85 : 0.55,
+            life: 0,
+            maxLife: power === 'bomb' ? 0.58 : 0.34,
+            gravity: -12,
+            rotation: 0,
+            vr: 0,
+            shape: 'smoke',
+          });
+        }
+      }
+
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const speed = (65 + Math.random() * (power === 'bomb' ? 260 : 165)) * (cell / 46);
+        const shapePool: Particle['shape'][] =
+          power === 'ice' ? ['shard', 'spark'] : ['diamond', 'circle', 'spark'];
+        particlesRef.current.push({
+          x,
+          y,
+          vx: Math.cos(ang) * speed,
+          vy: Math.sin(ang) * speed - (power === 'ice' ? 40 : 65),
+          size: (power === 'ice' ? 4.5 : 4) + Math.random() * (power === 'bomb' ? 6.5 : 4.5),
+          color:
+            power === 'ice'
+              ? i % 2 === 0
+                ? '#e0f2fe'
+                : '#7dd3fc'
+              : i % 4 === 0
+                ? '#fef08a'
+                : color,
+          alpha: 1,
+          life: 0,
+          maxLife: 0.42 + Math.random() * 0.36,
+          gravity: power === 'ice' ? 460 : 320,
+          rotation: Math.random() * Math.PI * 2,
+          vr: (Math.random() - 0.5) * 10,
+          shape: shapePool[Math.floor(Math.random() * shapePool.length)],
+        });
+      }
+    },
+    [cellToCanvas]
+  );
+
+  const spawnBeam = useCallback(
+    (r1: number, c1: number, r2: number, c2: number, color: string, width = 18) => {
+      const p1 = cellToCanvas(r1, c1);
+      const p2 = cellToCanvas(r2, c2);
+      beamsRef.current.push({
+        x1: p1.x,
+        y1: p1.y,
+        x2: p2.x,
+        y2: p2.y,
+        life: 0,
+        maxLife: 0.28,
+        color,
+        width,
+      });
+    },
+    [cellToCanvas]
+  );
+
+  const spawnFloatingText = useCallback(
+    (r: number, c: number, text: string, color = '#4ade80', size = 22, stroke = '#14532d') => {
+      const { x, y } = cellToCanvas(r, c);
+      textsRef.current.push({
+        x,
+        y,
+        vy: -58,
+        text,
+        color,
+        stroke,
+        size,
+        life: 0,
+        maxLife: 0.78,
+      });
+    },
+    [cellToCanvas]
+  );
+
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const resize = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    };
+
+    resize();
+    const ro = new ResizeObserver(resize);
+    if (canvasRef.current) ro.observe(canvasRef.current);
+
+    const loop = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+
+          // Rung lắc màn hình mượt trực tiếp qua DOM ref
+          if (boardWrapRef.current) {
+            if (shakeRef.current > 0.25) {
+              const sx = (Math.random() - 0.5) * shakeRef.current * 2;
+              const sy = (Math.random() - 0.5) * shakeRef.current * 2;
+              boardWrapRef.current.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+              shakeRef.current = Math.max(0, shakeRef.current - dt * 36);
+            } else if (boardWrapRef.current.style.transform) {
+              boardWrapRef.current.style.transform = '';
+            }
+          }
+
+          // Vẽ tia laser
+          for (let i = beamsRef.current.length - 1; i >= 0; i--) {
+            const b = beamsRef.current[i];
+            b.life += dt;
+            if (b.life >= b.maxLife) {
+              beamsRef.current.splice(i, 1);
+              continue;
+            }
+            const t = 1 - b.life / b.maxLife;
+            ctx.save();
+            ctx.globalAlpha = t;
+            ctx.lineCap = 'round';
+            ctx.strokeStyle = b.color;
+            ctx.lineWidth = b.width * t;
+            ctx.shadowColor = b.color;
+            ctx.shadowBlur = 16;
+            ctx.beginPath();
+            ctx.moveTo(b.x1, b.y1);
+            ctx.lineTo(b.x2, b.y2);
+            ctx.stroke();
+
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = b.width * 0.42 * t;
+            ctx.beginPath();
+            ctx.moveTo(b.x1, b.y1);
+            ctx.lineTo(b.x2, b.y2);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Vẽ vòng sóng xung kích
+          for (let i = shockwavesRef.current.length - 1; i >= 0; i--) {
+            const sw = shockwavesRef.current[i];
+            sw.radius += (sw.maxRadius - sw.radius) * Math.min(1, dt * 11);
+            sw.alpha -= dt * 2.4;
+            if (sw.alpha <= 0) {
+              shockwavesRef.current.splice(i, 1);
+              continue;
+            }
+            ctx.save();
+            ctx.globalAlpha = sw.alpha;
+            ctx.strokeStyle = sw.color;
+            ctx.lineWidth = sw.lineWidth;
+            ctx.beginPath();
+            ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Vẽ hạt nổ & mảnh vỡ ngọc
+          for (let i = particlesRef.current.length - 1; i >= 0; i--) {
+            const p = particlesRef.current[i];
+            p.life += dt;
+            if (p.life >= p.maxLife) {
+              particlesRef.current.splice(i, 1);
+              continue;
+            }
+            const progress = p.life / p.maxLife;
+            p.vy += p.gravity * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.rotation += p.vr * dt;
+
+            ctx.save();
+            ctx.globalAlpha = p.alpha * (1 - progress);
+            ctx.translate(p.x, p.y);
+            ctx.rotate(p.rotation);
+
+            if (p.shape === 'smoke') {
+              const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, p.size * (0.7 + progress * 0.65));
+              grad.addColorStop(0, '#ffffff');
+              grad.addColorStop(0.45, p.color);
+              grad.addColorStop(1, 'rgba(251,146,60,0)');
+              ctx.fillStyle = grad;
+              ctx.beginPath();
+              ctx.arc(0, 0, p.size * (0.7 + progress * 0.65), 0, Math.PI * 2);
+              ctx.fill();
+            } else if (p.shape === 'diamond') {
+              ctx.fillStyle = p.color;
+              ctx.beginPath();
+              ctx.moveTo(0, -p.size);
+              ctx.lineTo(p.size * 0.85, 0);
+              ctx.lineTo(0, p.size);
+              ctx.lineTo(-p.size * 0.85, 0);
+              ctx.closePath();
+              ctx.fill();
+              ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+            } else if (p.shape === 'shard') {
+              ctx.fillStyle = p.color;
+              ctx.beginPath();
+              ctx.moveTo(-p.size, -p.size * 0.4);
+              ctx.lineTo(p.size, 0);
+              ctx.lineTo(-p.size * 0.2, p.size);
+              ctx.closePath();
+              ctx.fill();
+            } else if (p.shape === 'spark') {
+              ctx.fillStyle = '#fffde7';
+              ctx.fillRect(-p.size * 0.35, -p.size, p.size * 0.7, p.size * 2);
+              ctx.fillRect(-p.size, -p.size * 0.35, p.size * 2, p.size * 0.7);
+            } else {
+              ctx.fillStyle = p.color;
+              ctx.beginPath();
+              ctx.arc(0, 0, p.size * 0.65, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+
+          // Vẽ số điểm bay lên
+          for (let i = textsRef.current.length - 1; i >= 0; i--) {
+            const tx = textsRef.current[i];
+            tx.life += dt;
+            if (tx.life >= tx.maxLife) {
+              textsRef.current.splice(i, 1);
+              continue;
+            }
+            const progress = tx.life / tx.maxLife;
+            tx.y += tx.vy * dt * (1 - progress * 0.55);
+            const scale = progress < 0.2 ? 0.6 + progress * 2.6 : 1.05;
+            ctx.save();
+            ctx.globalAlpha = progress > 0.65 ? (1 - progress) / 0.35 : 1;
+            ctx.translate(tx.x, tx.y);
+            ctx.scale(scale, scale);
+            ctx.font = `900 ${tx.size}px system-ui, -apple-system, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.lineWidth = 5;
+            ctx.strokeStyle = tx.stroke;
+            ctx.strokeText(tx.text, 0, 0);
+            ctx.fillStyle = tx.color;
+            ctx.fillText(tx.text, 0, 0);
+            ctx.restore();
+          }
+        }
+      }
+
+      rafId = window.requestAnimationFrame(loop);
+    };
+
+    rafId = window.requestAnimationFrame(loop);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
+
+  // ============================================================
+  // 8. KHỞI TẠO MÀN, XÁO TRỘN & XỬ LÝ CHUỖI COMBO
+  // ============================================================
+
+  const startLevel = useCallback(
+    (targetLevel: number, keepScore = false) => {
+      const safeLv = Math.max(1, Math.floor(targetLevel));
+      runTokenRef.current += 1;
+      busyRef.current = false;
+
+      const cfg = generateLevelConfig(safeLv);
+      const freshBoard = buildInitialBoard(cfg);
+      setLevel(safeLv);
+      setHighestLevel((prev) => Math.max(prev, safeLv));
+      setConfig(cfg);
+      setBoard(freshBoard);
+      setGoals(cfg.goals.map((g) => ({ ...g })));
+      setMovesLeft(cfg.maxMoves);
+      if (!keepScore) setScore(0);
+      setSelected(null);
+      setHintCells([]);
+      setActiveBooster(null);
+      setJumpInput(String(safeLv));
+      setShowLevelPicker(false);
+      setPhase('playing');
+      particlesRef.current = [];
+      shockwavesRef.current = [];
+      beamsRef.current = [];
+      textsRef.current = [];
+      resetIdleHint();
+    },
+    [resetIdleHint]
+  );
+
+  const countIceRemaining = (b: Cell[][]): number => {
+    let total = 0;
+    for (let r = 0; r < BOARD_SIZE; r++) {
+      for (let c = 0; c < BOARD_SIZE; c++) {
+        if (b[r][c].active && b[r][c].ice > 0) total++;
+      }
+    }
+    return total;
+  };
+
+  const iceRemaining = useMemo(() => countIceRemaining(board), [board]);
+
+  const shuffleBoardGems = useCallback(
+    (currentBoard: Cell[][]): Cell[][] => {
+      const next = cloneBoard(currentBoard);
+      const coords: Array<{ r: number; c: number }> = [];
+      const colors: GemColor[] = [];
+
+      for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+          const cell = next[r][c];
+          if (cell.active && !cell.locked && cell.gem && cell.gem.special === 'none') {
+            coords.push({ r, c });
+            colors.push(cell.gem.color);
+          }
+        }
+      }
+
+      if (coords.length < 3) return next;
+
+      for (let attempt = 0; attempt < 30; attempt++) {
+        for (let i = colors.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [colors[i], colors[j]] = [colors[j], colors[i]];
+        }
+        coords.forEach((p, idx) => {
+          if (next[p.r][p.c].gem) {
+            next[p.r][p.c].gem = createGem(colors[idx], 'none', true);
+          }
+        });
+        if (findRawRuns(next).runs.length === 0 && findValidMove(next)) {
+          return next;
+        }
+      }
+
+      // Đảm bảo chắc chắn có nước đi
+      const first = coords[0];
+      if (next[first.r][first.c].gem) {
+        next[first.r][first.c].gem!.special = 'color';
+      }
+      return next;
+    },
+    []
+  );
+
+  // Cộng điểm + kiểm tra kỷ lục
+  const addScore = useCallback((points: number) => {
+    setScore((prev) => {
+      const updated = prev + points;
+      setBestScore((best) => Math.max(best, updated));
+      return updated;
+    });
+  }, []);
+
+  // Thực thi vụ nổ và dây chuyền rơi trọng lực
+  const resolveBoard = useCallback(
+    async (
+      initialBoard: Cell[][],
+      seedClears: Array<{ r: number; c: number }>,
+      spawnList: Array<{ r: number; c: number; color: GemColor; special: SpecialType }>,
+      preferredAnchors: Array<{ r: number; c: number }>,
+      myToken: number,
+      forcedCombo = 0
+    ) => {
+      let curBoard = cloneBoard(initialBoard);
+      let curGoals = goalsRef.current.map((g) => ({ ...g }));
+      let combo = forcedCombo;
+      let pendingSeed = seedClears;
+      let pendingSpawns = spawnList;
+      let anchors = preferredAnchors;
+
+      while (myToken === runTokenRef.current) {
+        const spawnMap = new Map<string, { color: GemColor; special: SpecialType }>();
+        const clearQueue: Array<{ r: number; c: number }> = [];
+
+        if (pendingSeed.length > 0) {
+          clearQueue.push(...pendingSeed);
+          pendingSpawns.forEach((s) => spawnMap.set(`${s.r},${s.c}`, { color: s.color, special: s.special }));
+          pendingSeed = [];
+          pendingSpawns = [];
+        } else {
+          const groups = findMatchGroups(curBoard, anchors);
+          anchors = [];
+          if (groups.length === 0) break;
+
+          for (const g of groups) {
+            g.cells.forEach((p) => clearQueue.push(p));
+            if (g.spawnSpecial !== 'none') {
+              spawnMap.set(`${g.anchor.r},${g.anchor.c}`, {
+                color: g.color,
+                special: g.spawnSpecial,
+              });
+            }
+          }
+        }
+
+        combo++;
+        sfxRef.current?.match(combo);
+
+        if (combo === 2) showComboBanner('ĐẸP LẮM! x2');
+        else if (combo === 3) showComboBanner('XUẤT SẮC! x3');
+        else if (combo >= 4) showComboBanner(`SIÊU COMBO! x${combo}`);
+
+        // BFS kích hoạt dây chuyền ngọc đặc biệt (tia sét / bom / cầu vồng)
+        const queuedSet = new Set<string>();
+        const triggeredSpecials = new Set<string>();
+        const expanded: Array<{ r: number; c: number }> = [];
+
+        const pushCell = (r: number, c: number) => {
+          if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) return;
+          if (!curBoard[r][c].active) return;
+          const k = `${r},${c}`;
+          if (queuedSet.has(k)) return;
+          queuedSet.add(k);
+          expanded.push({ r, c });
+        };
+
+        clearQueue.forEach((p) => pushCell(p.r, p.c));
+
+        let head = 0;
+        let hasBombBlast = false;
+        while (head < expanded.length) {
+          const { r, c } = expanded[head++];
+          const k = `${r},${c}`;
+          const gem = curBoard[r][c].gem;
+          if (!gem || gem.special === 'none' || triggeredSpecials.has(k)) continue;
+          // Chỉ kích nổ đặc biệt nếu nó không phải viên mới sinh ở chính ô này
+          triggeredSpecials.add(k);
+
+          if (gem.special === 'h_line') {
+            sfxRef.current?.laser();
+            spawnBeam(r, 0, r, BOARD_SIZE - 1, '#fef08a', 20);
+            shakeRef.current = Math.max(shakeRef.current, 6);
+            for (let cc = 0; cc < BOARD_SIZE; cc++) pushCell(r, cc);
+          } else if (gem.special === 'v_line') {
+            sfxRef.current?.laser();
+            spawnBeam(0, c, BOARD_SIZE - 1, c, '#fef08a', 20);
+            shakeRef.current = Math.max(shakeRef.current, 6);
+            for (let rr = 0; rr < BOARD_SIZE; rr++) pushCell(rr, c);
+          } else if (gem.special === 'bomb') {
+            hasBombBlast = true;
+            sfxRef.current?.bomb();
+            spawnExplosion(r, c, '#fb923c', 'bomb');
+            shakeRef.current = Math.max(shakeRef.current, 10);
+            for (let dr = -1; dr <= 1; dr++) {
+              for (let dc = -1; dc <= 1; dc++) {
+                pushCell(r + dr, c + dc);
+              }
+            }
+          } else if (gem.special === 'color') {
+            sfxRef.current?.rainbow();
+            const targetColor = getMostCommonColor(curBoard);
+            shakeRef.current = Math.max(shakeRef.current, 8);
+            for (let rr = 0; rr < BOARD_SIZE; rr++) {
+              for (let cc = 0; cc < BOARD_SIZE; cc++) {
+                const tg = curBoard[rr][cc].gem;
+                if (curBoard[rr][cc].active && tg && tg.color === targetColor) {
+                  spawnBeam(r, c, rr, cc, GEM_META[targetColor].particle, 8);
+                  pushCell(rr, cc);
+                }
+              }
+            }
+          }
+        }
+
+        // Đánh dấu popping để co giãn trước khi biến mất
+        expanded.forEach(({ r, c }) => {
+          if (curBoard[r][c].gem && !curBoard[r][c].locked) {
+            curBoard[r][c].gem!.popping = true;
+          }
+        });
+        setBoard(cloneBoard(curBoard));
+        await sleep(hasBombBlast ? 130 : 95);
+        if (myToken !== runTokenRef.current) return;
+
+        // Phá ô, trừ băng, mở khóa, cộng điểm & thu thập mục tiêu
+        let stepScore = 0;
+        let brokeIce = false;
+
+        for (const { r, c } of expanded) {
+          const cell = curBoard[r][c];
+          if (!cell.active) continue;
+
+          if (cell.locked) {
+            cell.locked = false;
+            spawnExplosion(r, c, '#e2e8f0', 'ice');
+            spawnFloatingText(r, c, '+10', '#f8fafc', 18, '#334155');
+            stepScore += 10;
+            continue;
+          }
+
+          const g = cell.gem;
+          if (!g) continue;
+
+          const pColor = g.special === 'color' ? '#fef08a' : GEM_META[g.color].particle;
+          spawnExplosion(r, c, pColor, g.special === 'bomb' ? 'bomb' : 'normal');
+
+          const pts = (g.special !== 'none' ? 20 : 5) * combo;
+          stepScore += pts;
+          spawnFloatingText(
+            r,
+            c,
+            `${pts}`,
+            combo >= 3 ? '#fde047' : combo === 2 ? '#86efac' : '#4ade80',
+            combo >= 2 ? 23 : 19,
+            '#14532d'
+          );
+
+          if (g.special === 'none') {
+            const goalIdx = curGoals.findIndex((it) => it.color === g.color);
+            if (goalIdx !== -1 && curGoals[goalIdx].collected < curGoals[goalIdx].target) {
+              curGoals[goalIdx] = {
+                ...curGoals[goalIdx],
+                collected: curGoals[goalIdx].collected + 1,
+              };
+            }
+          }
+
+          if (cell.ice > 0) {
+            cell.ice -= 1;
+            brokeIce = true;
+            spawnExplosion(r, c, '#bae6fd', 'ice');
+          }
+
+          cell.gem = null;
+        }
+
+        if (brokeIce) sfxRef.current?.ice();
+        addScore(stepScore);
+        setGoals([...curGoals]);
+
+        // Đặt lại các ngọc đặc biệt mới sinh
+        spawnMap.forEach((info, key) => {
+          const [rr, cc] = key.split(',').map(Number);
+          if (curBoard[rr][cc].active && !curBoard[rr][cc].locked) {
+            curBoard[rr][cc].gem = createGem(info.color, info.special, false);
+          }
+        });
+
+        setBoard(cloneBoard(curBoard));
+        await sleep(110);
+        if (myToken !== runTokenRef.current) return;
+
+        // Trọng lực rơi xuống từng cột (bỏ qua ô khóa, không bao giờ kẹt)
+        for (let c = 0; c < BOARD_SIZE; c++) {
+          const unlockedRows: number[] = [];
+          for (let r = 0; r < BOARD_SIZE; r++) {
+            if (curBoard[r][c].active && !curBoard[r][c].locked) {
+              unlockedRows.push(r);
+            }
+          }
+          const survivors: Gem[] = [];
+          for (let i = unlockedRows.length - 1; i >= 0; i--) {
+            const g = curBoard[unlockedRows[i]][c].gem;
+            if (g) survivors.push({ ...g, popping: false, newlySpawned: false });
+          }
+          for (let i = unlockedRows.length - 1; i >= 0; i--) {
+            const rr = unlockedRows[i];
+            const idx = unlockedRows.length - 1 - i;
+            if (idx < survivors.length) {
+              curBoard[rr][c].gem = survivors[idx];
+            } else {
+              curBoard[rr][c].gem = createGem(randColor(configRef.current.numColors), 'none', true);
+            }
+          }
+        }
+
+        setBoard(cloneBoard(curBoard));
+        await sleep(230);
+        if (myToken !== runTokenRef.current) return;
+
+        // Xóa cờ newlySpawned để sẵn sàng lần rơi kế tiếp
+        for (let r = 0; r < BOARD_SIZE; r++) {
+          for (let c = 0; c < BOARD_SIZE; c++) {
+            if (curBoard[r][c].gem?.newlySpawned) {
+              curBoard[r][c].gem!.newlySpawned = false;
+            }
+          }
+        }
+      }
+
+      // Kiểm tra thắng / thua / hết nước đi
+      const iceLeft = countIceRemaining(curBoard);
+      const goalsDone = curGoals.every((g) => g.collected >= g.target);
+
+      if (iceLeft === 0 && goalsDone) {
+        const moveBonus = modeRef.current === 'moves' ? Math.max(0, movesRef.current) * 50 : 0;
+        if (moveBonus > 0) {
+          addScore(moveBonus);
+          showToast(`Thưởng lượt thừa: +${moveBonus}`, 2000);
+        }
+        // Tặng thêm 1 trợ giúp ngẫu nhiên mỗi khi qua màn
+        const giftPool: BoosterKey[] = ['hammer', 'shuffle', 'hint'];
+        const gift = giftPool[configRef.current.level % giftPool.length];
+        setBoosters((prev) => ({ ...prev, [gift]: prev[gift] + 1 }));
+        setHighestLevel((prev) => Math.max(prev, configRef.current.level + 1));
+        sfxRef.current?.win();
+        setPhase('won');
+        busyRef.current = false;
+        return;
+      }
+
+      if (modeRef.current === 'moves' && movesRef.current <= 0) {
+        sfxRef.current?.lose();
+        setPhase('lost');
+        busyRef.current = false;
+        return;
+      }
+
+      if (!findValidMove(curBoard)) {
+        showToast('Hết nước đi — Đang đảo ngọc!', 1300);
+        await sleep(380);
+        if (myToken !== runTokenRef.current) return;
+        curBoard = shuffleBoardGems(curBoard);
+        setBoard(cloneBoard(curBoard));
+      }
+
+      busyRef.current = false;
+      resetIdleHint();
+    },
+    [
+      addScore,
+      resetIdleHint,
+      shuffleBoardGems,
+      showComboBanner,
+      showToast,
+      spawnBeam,
+      spawnExplosion,
+      spawnFloatingText,
+    ]
+  );
+
+  // Thực hiện hoán đổi 2 ô kề nhau
+  const trySwap = useCallback(
+    async (a: { r: number; c: number }, b: { r: number; c: number }) => {
+      if (busyRef.current || phaseRef.current !== 'playing') return;
+      if (!isAdjacent(a, b)) return;
+
+      const bCur = boardRef.current;
+      const ca = bCur[a.r][a.c];
+      const cb = bCur[b.r][b.c];
+      if (!ca.active || !cb.active || ca.locked || cb.locked || !ca.gem || !cb.gem) return;
+
+      sfxRef.current?.unlock();
+      busyRef.current = true;
+      setSelected(null);
+      setHintCells([]);
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+
+      const myToken = runTokenRef.current;
+      const swapped = cloneBoard(bCur);
+      const tmp = swapped[a.r][a.c].gem;
+      swapped[a.r][a.c].gem = swapped[b.r][b.c].gem;
+      swapped[b.r][b.c].gem = tmp;
+
+      sfxRef.current?.swap();
+      setBoard(swapped);
+      await sleep(175);
+      if (myToken !== runTokenRef.current) return;
+
+      const gA = swapped[a.r][a.c].gem!;
+      const gB = swapped[b.r][b.c].gem!;
+
+      // Combo đặc biệt khi đổi trực tiếp 2 ngọc đặc biệt hoặc Cầu vồng
+      const isDoubleSpecial =
+        gA.special === 'color' ||
+        gB.special === 'color' ||
+        (gA.special !== 'none' && gB.special !== 'none');
+
+      if (isDoubleSpecial) {
+        if (modeRef.current === 'moves') {
+          setMovesLeft((m) => Math.max(0, m - 1));
+        }
+
+        const seed: Array<{ r: number; c: number }> = [a, b];
+
+        if (gA.special === 'color' && gB.special === 'color') {
+          // Nổ TOÀN BÀN!
+          sfxRef.current?.rainbow();
+          sfxRef.current?.bomb();
+          shakeRef.current = 14;
+          showComboBanner('SIÊU BÃO CẦU VỒNG!');
+          for (let r = 0; r < BOARD_SIZE; r++) {
+            for (let c = 0; c < BOARD_SIZE; c++) {
+              if (swapped[r][c].active) seed.push({ r, c });
+            }
+          }
+        } else if (gA.special === 'color' || gB.special === 'color') {
+          const other = gA.special === 'color' ? gB : gA;
+          const colorCell = gA.special === 'color' ? a : b;
+          const targetColor =
+            other.special === 'color' ? getMostCommonColor(swapped) : other.color;
+          sfxRef.current?.rainbow();
+          shakeRef.current = 10;
+
+          for (let r = 0; r < BOARD_SIZE; r++) {
+            for (let c = 0; c < BOARD_SIZE; c++) {
+              const g = swapped[r][c].gem;
+              if (swapped[r][c].active && g && g.color === targetColor) {
+                spawnBeam(colorCell.r, colorCell.c, r, c, GEM_META[targetColor].particle, 9);
+                if (other.special !== 'none') {
+                  swapped[r][c].gem!.special =
+                    other.special === 'bomb'
+                      ? 'bomb'
+                      : (r + c) % 2 === 0
+                        ? 'h_line'
+                        : 'v_line';
+                }
+                seed.push({ r, c });
+              }
+            }
+          }
+        } else if (gA.special === 'bomb' && gB.special === 'bomb') {
+          // Bom 5x5 cực đại
+          sfxRef.current?.bomb();
+          shakeRef.current = 13;
+          showComboBanner('BOM SIÊU TO 5×5!');
+          for (let dr = -2; dr <= 2; dr++) {
+            for (let dc = -2; dc <= 2; dc++) {
+              const nr = b.r + dr;
+              const nc = b.c + dc;
+              if (nr >= 0 && nr < BOARD_SIZE && nc >= 0 && nc < BOARD_SIZE && swapped[nr][nc].active) {
+                seed.push({ r: nr, c: nc });
+              }
+            }
+          }
+        } else if (gA.special === 'bomb' || gB.special === 'bomb') {
+          // Chữ thập 3 hàng × 3 cột
+          sfxRef.current?.bomb();
+          sfxRef.current?.laser();
+          shakeRef.current = 12;
+          showComboBanner('CHỮ THẬP 3×3!');
+          for (let d = -1; d <= 1; d++) {
+            const rr = b.r + d;
+            const cc = b.c + d;
+            if (rr >= 0 && rr < BOARD_SIZE) {
+              spawnBeam(rr, 0, rr, BOARD_SIZE - 1, '#fb923c', 18);
+              for (let k = 0; k < BOARD_SIZE; k++) if (swapped[rr][k].active) seed.push({ r: rr, c: k });
+            }
+            if (cc >= 0 && cc < BOARD_SIZE) {
+              spawnBeam(0, cc, BOARD_SIZE - 1, cc, '#fb923c', 18);
+              for (let k = 0; k < BOARD_SIZE; k++) if (swapped[k][cc].active) seed.push({ r: k, c: cc });
+            }
+          }
+        } else {
+          // 2 tia sét -> Chữ thập toàn hàng + cột
+          sfxRef.current?.laser();
+          shakeRef.current = 9;
+          spawnBeam(b.r, 0, b.r, BOARD_SIZE - 1, '#fef08a', 20);
+          spawnBeam(0, b.c, BOARD_SIZE - 1, b.c, '#fef08a', 20);
+          for (let k = 0; k < BOARD_SIZE; k++) {
+            if (swapped[b.r][k].active) seed.push({ r: b.r, c: k });
+            if (swapped[k][b.c].active) seed.push({ r: k, c: b.c });
+          }
+        }
+
+        // Bỏ special của 2 ô gốc để tránh lặp
+        swapped[a.r][a.c].gem!.special = 'none';
+        swapped[b.r][b.c].gem!.special = 'none';
+        await resolveBoard(swapped, seed, [], [a, b], myToken, 0);
+        return;
+      }
+
+      // Kiểm tra khớp 3+ thông thường
+      const matches = findMatchGroups(swapped, [b, a]);
+      if (matches.length === 0) {
+        sfxRef.current?.invalid();
+        setBoard(cloneBoard(bCur));
+        await sleep(165);
+        if (myToken !== runTokenRef.current) return;
+        busyRef.current = false;
+        resetIdleHint();
+        return;
+      }
+
+      if (modeRef.current === 'moves') {
+        setMovesLeft((m) => Math.max(0, m - 1));
+      }
+
+      const seedClears: Array<{ r: number; c: number }> = [];
+      const spawnList: Array<{ r: number; c: number; color: GemColor; special: SpecialType }> = [];
+      for (const m of matches) {
+        seedClears.push(...m.cells);
+        if (m.spawnSpecial !== 'none') {
+          spawnList.push({ r: m.anchor.r, c: m.anchor.c, color: m.color, special: m.spawnSpecial });
+        }
+      }
+
+      await resolveBoard(swapped, seedClears, spawnList, [b, a], myToken, 0);
+    },
+    [resetIdleHint, resolveBoard, showComboBanner, spawnBeam]
+  );
+
+  // Dùng công cụ trợ giúp
+  const handleBoosterClick = useCallback(
+    async (key: BoosterKey) => {
+      if (busyRef.current || phaseRef.current !== 'playing') return;
+      sfxRef.current?.unlock();
+
+      if (boosters[key] <= 0) {
+        showToast('Hết lượt trợ giúp! Qua màn để nhận thêm.');
+        return;
+      }
+
+      if (key === 'hint') {
+        const mv = findValidMove(boardRef.current);
+        if (mv) {
+          setHintCells([mv.a, mv.b]);
+          setBoosters((prev) => ({ ...prev, hint: Math.max(0, prev.hint - 1) }));
+          sfxRef.current?.swap();
+        } else {
+          showToast('Không có nước đi, hãy bấm Đảo ngọc!');
+        }
+        return;
+      }
+
+      if (key === 'shuffle') {
+        busyRef.current = true;
+        setBoosters((prev) => ({ ...prev, shuffle: Math.max(0, prev.shuffle - 1) }));
+        setSelected(null);
+        setHintCells([]);
+        const shuffled = shuffleBoardGems(boardRef.current);
+        setBoard(shuffled);
+        sfxRef.current?.rainbow();
+        showToast('Đã xáo trộn ngọc!', 1000);
+        await sleep(220);
+        busyRef.current = false;
+        resetIdleHint();
+        return;
+      }
+
+      if (key === 'hammer') {
+        if (activeBooster === 'hammer') {
+          setActiveBooster(null);
+        } else {
+          setActiveBooster('hammer');
+          setSelected(null);
+          showToast('Chạm vào 1 ô để đập vỡ!', 1800);
+        }
+      }
+    },
+    [activeBooster, boosters, resetIdleHint, shuffleBoardGems, showToast]
+  );
+
+  const useHammerAt = useCallback(
+    async (r: number, c: number) => {
+      if (busyRef.current) return;
+      const cell = boardRef.current[r][c];
+      if (!cell.active) return;
+
+      busyRef.current = true;
+      setActiveBooster(null);
+      setBoosters((prev) => ({ ...prev, hammer: Math.max(0, prev.hammer - 1) }));
+      sfxRef.current?.bomb();
+      shakeRef.current = 8;
+      await resolveBoard(cloneBoard(boardRef.current), [{ r, c }], [], [], runTokenRef.current, 0);
+    },
+    [resolveBoard]
+  );
+
+  // ============================================================
+  // 9. TƯƠNG TÁC CHẠM & VUỐT (TỐI ƯU CẢ ĐIỆN THOẠI & MÁY TÍNH)
+  // ============================================================
+
+  const handleCellPointerDown = (r: number, c: number, e: React.PointerEvent<HTMLDivElement>) => {
+    if (busyRef.current || phase !== 'playing') return;
+    const cell = board[r][c];
+    if (!cell.active) return;
+    sfxRef.current?.unlock();
+
+    if (activeBooster === 'hammer') {
+      void useHammerAt(r, c);
+      return;
+    }
+
+    if (cell.locked || !cell.gem) {
+      showToast('Ô đang bị khóa! Hãy ghép ngọc cạnh nó.', 1000);
+      return;
+    }
+
+    pointerStartRef.current = { r, c, x: e.clientX, y: e.clientY, swapped: false };
+    resetIdleHint();
+  };
+
+  const handleBoardPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = pointerStartRef.current;
+    if (!start || start.swapped || busyRef.current || phase !== 'playing') return;
+
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    const threshold = 18;
+
+    if (Math.abs(dx) < threshold && Math.abs(dy) < threshold) return;
+
+    start.swapped = true;
+    let nr = start.r;
+    let nc = start.c;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      nc += dx > 0 ? 1 : -1;
+    } else {
+      nr += dy > 0 ? 1 : -1;
+    }
+    if (nr >= 0 && nr < BOARD_SIZE && nc >= 0 && nc < BOARD_SIZE) {
+      void trySwap({ r: start.r, c: start.c }, { r: nr, c: nc });
+    }
+  };
+
+  const handleCellPointerUp = (r: number, c: number) => {
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    if (!start || start.swapped || busyRef.current || phase !== 'playing') return;
+    if (activeBooster === 'hammer') return;
+
+    if (!selected) {
+      setSelected({ r, c });
+      return;
+    }
+
+    if (selected.r === r && selected.c === c) {
+      setSelected(null);
+      return;
+    }
+
+    if (isAdjacent(selected, { r, c })) {
+      void trySwap(selected, { r, c });
+    } else {
+      setSelected({ r, c });
+    }
+  };
+
+  // Danh sách gem đang sống để render GPU mượt bằng translate3d
+  const activeGems = useMemo(() => {
+    const list: Array<{ r: number; c: number; gem: Gem }> = [];
+    for (let r = 0; r < BOARD_SIZE; r++) {
+      for (let c = 0; c < BOARD_SIZE; c++) {
+        const cell = board[r][c];
+        if (cell.active && cell.gem) {
+          list.push({ r, c, gem: cell.gem });
+        }
+      }
+    }
+    return list.sort((a, b) => a.gem.id - b.gem.id);
+  }, [board]);
+
+  const hintSet = useMemo(() => new Set(hintCells.map((p) => `${p.r},${p.c}`)), [hintCells]);
+
+  // ============================================================
+  // 10. GIAO DIỆN ĐỒ HỌA BÁM SÁT ẢNH MẪU
+  // ============================================================
+
+  return (
+    <div
+      className="relative flex h-[100dvh] w-full flex-col items-center justify-between overflow-hidden select-none text-white"
+      style={{
+        background:
+          'linear-gradient(180deg, #2b1d34 0%, #4d3550 24%, #7f5d6b 48%, #b37866 72%, #d98e54 88%, #a65c36 100%)',
+        touchAction: 'manipulation',
+      }}
+      onPointerUp={() => {
+        pointerStartRef.current = null;
+      }}
+    >
+      {/* CSS Animations nội bộ (không cần file CSS rời) */}
+      <style>{`
+        @keyframes gemDropIn {
+          0% { transform: translateY(-135%) scale(0.85); opacity: 0.45; }
+          75% { transform: translateY(6%) scale(1.03); opacity: 1; }
+          100% { transform: translateY(0) scale(1); opacity: 1; }
+        }
+        @keyframes hintPulse {
+          0%, 100% { transform: scale(1); filter: drop-shadow(0 0 4px rgba(253,224,71,0.5)); }
+          50% { transform: scale(1.13); filter: drop-shadow(0 0 14px rgba(254,240,138,1)); }
+        }
+        @keyframes cloudDrift {
+          0% { transform: translateX(-8%); }
+          50% { transform: translateX(8%); }
+          100% { transform: translateX(-8%); }
+        }
+        @keyframes popToast {
+          0% { transform: translate(-50%, 8px) scale(0.9); opacity: 0; }
+          100% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+        }
+        .gem-drop { animation: gemDropIn 260ms cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+        .gem-hint { animation: hintPulse 900ms ease-in-out infinite; }
+      `}</style>
+
+      {/* Lớp nền mây & sa mạc hoàng hôn */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div
+          className="absolute -left-24 top-10 h-44 w-96 rounded-full opacity-25 blur-3xl"
+          style={{
+            background: 'radial-gradient(circle, #fde68a 0%, #c08497 50%, transparent 75%)',
+            animation: 'cloudDrift 20s ease-in-out infinite',
+          }}
+        />
+        <div
+          className="absolute -right-24 top-28 h-52 w-[26rem] rounded-full opacity-25 blur-3xl"
+          style={{
+            background: 'radial-gradient(circle, #f1c0b9 0%, #7c5870 55%, transparent 78%)',
+            animation: 'cloudDrift 26s ease-in-out infinite reverse',
+          }}
+        />
+        {/* Dải cát / núi mờ dưới đáy giống ảnh mẫu */}
+        <svg viewBox="0 0 1000 180" preserveAspectRatio="none" className="absolute bottom-0 left-0 h-28 w-full opacity-45">
+          <path d="M0,115 Q200,72 420,108 T860,82 L1000,98 L1000,180 L0,180 Z" fill="#8f4f32" />
+          <path d="M0,136 Q280,104 560,134 T1000,118 L1000,180 L0,180 Z" fill="#c97a45" />
+        </svg>
+      </div>
+
+      {/* Container chính chuẩn dọc Mobile / Desktop */}
+      <div className="relative z-10 flex h-full w-full max-w-[460px] flex-col justify-between px-2.5 pb-2.5 pt-2.5 sm:px-3">
+        {/* ================= HEADER: LEVEL / SCORE / BEST / PAUSE ================= */}
+        <div>
+          <div className="flex items-center gap-2">
+            <div
+              className="flex flex-1 items-center justify-around rounded-xl border-2 px-2 py-1.5 shadow-[0_6px_16px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,235,170,0.35)]"
+              style={{
+                borderColor: '#d9ae57',
+                background: 'linear-gradient(180deg, rgba(24,24,42,0.92) 0%, rgba(16,14,28,0.96) 100%)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLevelPicker(true);
+                  setPhase('paused');
+                }}
+                className="flex flex-col items-center leading-tight active:scale-95"
+                title="Chọn màn vô cấp"
+              >
+                <span className="text-[10px] font-extrabold tracking-wider text-amber-300">LEVEL</span>
+                <span className="text-lg font-black tabular-nums text-white drop-shadow">{config.label}</span>
+              </button>
+
+              <div className="h-7 w-[1px] bg-amber-300/25" />
+
+              <div className="flex flex-col items-center leading-tight">
+                <span className="text-[10px] font-extrabold tracking-wider text-amber-300">SCORE</span>
+                <span className="text-lg font-black tabular-nums text-white drop-shadow">{score}</span>
+              </div>
+
+              <div className="h-7 w-[1px] bg-amber-300/25" />
+
+              <div className="flex flex-col items-center leading-tight">
+                <span className="text-[10px] font-extrabold tracking-wider text-amber-300">BEST</span>
+                <span className="text-lg font-black tabular-nums text-white drop-shadow">{bestScore}</span>
+              </div>
+            </div>
+
+            {/* Nút Pause xanh bóng giống ảnh mẫu */}
+            <button
+              type="button"
+              onClick={() => setPhase((p) => (p === 'paused' ? 'playing' : 'paused'))}
+              aria-label="Tạm dừng"
+              className="flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-xl border-2 border-sky-200/90 shadow-[0_5px_12px_rgba(0,0,0,0.45),inset_0_2px_4px_rgba(255,255,255,0.55)] transition active:scale-95"
+              style={{
+                background: 'linear-gradient(180deg, #60b8f8 0%, #2472b8 55%, #16497a 100%)',
+              }}
+            >
+              <div className="flex gap-1.5">
+                <span className="h-5 w-2 rounded-sm bg-white shadow-sm" />
+                <span className="h-5 w-2 rounded-sm bg-white shadow-sm" />
+              </div>
+            </button>
+          </div>
+
+          {/* ================= HÀNG MỤC TIÊU NGỌC + Ô BĂNG + LƯỢT ĐI ================= */}
+          <div className="mt-2 flex items-center justify-between px-1">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              {goals.map((g) => {
+                const remain = Math.max(0, g.target - g.collected);
+                const done = remain === 0;
+                return (
+                  <div
+                    key={g.color}
+                    className={`relative flex h-11 w-11 items-center justify-center rounded-xl p-1 transition ${
+                      done ? 'bg-emerald-950/55 ring-1 ring-emerald-400/70' : 'bg-black/25'
+                    }`}
+                  >
+                    <GemSVG color={g.color} special="none" uid={`goal-${g.color}`} />
+                    <span
+                      className={`absolute -bottom-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full border px-1 text-[10px] font-black shadow ${
+                        done
+                          ? 'border-emerald-200 bg-emerald-500 text-white'
+                          : 'border-amber-200/80 bg-[#1f1629] text-amber-200'
+                      }`}
+                    >
+                      {done ? '✓' : remain}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {/* Chỉ số ô băng cần phá */}
+              <div
+                className={`ml-0.5 flex h-11 min-w-[46px] flex-col items-center justify-center rounded-xl border px-1.5 shadow-inner ${
+                  iceRemaining === 0
+                    ? 'border-emerald-300/80 bg-emerald-900/60 text-emerald-200'
+                    : 'border-sky-200/80 bg-sky-100/25 text-white'
+                }`}
+                title="Số ô băng còn lại"
+              >
+                <span className="h-3.5 w-3.5 rounded-[3px] border border-white/90 bg-gradient-to-br from-white via-sky-200 to-sky-400 shadow" />
+                <span className="mt-0.5 text-[10px] font-black leading-none">
+                  {iceRemaining === 0 ? 'Xong' : iceRemaining}
+                </span>
+              </div>
+            </div>
+
+            {/* Lượt đi còn lại hoặc vô hạn (∞) */}
+            <div
+              className="flex h-11 min-w-[54px] flex-col items-center justify-center rounded-xl border-2 px-2 shadow-lg"
+              style={{
+                borderColor: mode === 'moves' && movesLeft <= 5 ? '#f87171' : '#d9ae57',
+                background:
+                  mode === 'moves' && movesLeft <= 5
+                    ? 'rgba(127,29,29,0.92)'
+                    : 'rgba(24,18,38,0.88)',
+              }}
+            >
+              <span className="text-[9px] font-bold tracking-wider text-amber-300">
+                {mode === 'endless' ? 'THƯ GIÃN' : 'LƯỢT'}
+              </span>
+              <span className="text-base font-black leading-none text-white">
+                {mode === 'endless' ? '∞' : movesLeft}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* ================= BÀN CỜ 8×8 VIỀN VÀNG KIM ================= */}
+        <div className="relative my-auto flex w-full items-center justify-center py-1">
+          {comboBanner && (
+            <div
+              className="pointer-events-none absolute -top-5 left-1/2 z-40 whitespace-nowrap rounded-full border border-amber-200/80 bg-gradient-to-r from-amber-600/95 via-yellow-500/95 to-orange-500/95 px-4 py-1 text-xs font-black tracking-wide text-white shadow-xl"
+              style={{ animation: 'popToast 220ms ease-out forwards' }}
+            >
+              {comboBanner}
+            </div>
+          )}
+
+          {toast && (
+            <div
+              className="pointer-events-none absolute top-2 left-1/2 z-40 whitespace-nowrap rounded-full border border-amber-200/70 bg-black/80 px-3.5 py-1 text-xs font-bold text-amber-100 shadow-lg"
+              style={{ animation: 'popToast 180ms ease-out forwards' }}
+            >
+              {toast}
+            </div>
+          )}
+
+          <div
+            ref={boardWrapRef}
+            className="relative aspect-square w-full max-w-[432px] select-none"
+            style={{ touchAction: 'none' }}
+            onPointerMove={handleBoardPointerMove}
+          >
+            {/* Lưới nền ô cờ & ô băng (kính bạc) */}
+            <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
+              {board.map((row, r) =>
+                row.map((cell, c) => {
+                  if (!cell.active) {
+                    return <div key={`bg-${r}-${c}`} className="bg-transparent" />;
+                  }
+
+                  const topActive = r > 0 && board[r - 1][c].active;
+                  const bottomActive = r < BOARD_SIZE - 1 && board[r + 1][c].active;
+                  const leftActive = c > 0 && board[r][c - 1].active;
+                  const rightActive = c < BOARD_SIZE - 1 && board[r][c + 1].active;
+
+                  const borderStyle: React.CSSProperties = {
+                    borderTop: topActive ? '1px solid rgba(255,255,255,0.08)' : '2.5px solid #e7c068',
+                    borderBottom: bottomActive ? '1px solid rgba(255,255,255,0.08)' : '2.5px solid #c99733',
+                    borderLeft: leftActive ? '1px solid rgba(255,255,255,0.08)' : '2.5px solid #e7c068',
+                    borderRight: rightActive ? '1px solid rgba(255,255,255,0.08)' : '2.5px solid #c99733',
+                    borderTopLeftRadius: !topActive && !leftActive ? '10px' : '0px',
+                    borderTopRightRadius: !topActive && !rightActive ? '10px' : '0px',
+                    borderBottomLeftRadius: !bottomActive && !leftActive ? '10px' : '0px',
+                    borderBottomRightRadius: !bottomActive && !rightActive ? '10px' : '0px',
+                  };
+
+                  const isDarkChecker = (r + c) % 2 === 0;
+                  const isSel = selected?.r === r && selected?.c === c;
+
+                  return (
+                    <div
+                      key={`bg-${r}-${c}`}
+                      onPointerDown={(e) => handleCellPointerDown(r, c, e)}
+                      onPointerUp={() => handleCellPointerUp(r, c)}
+                      className="relative cursor-pointer"
+                      style={{
+                        ...borderStyle,
+                        backgroundColor: isDarkChecker
+                          ? 'rgba(30, 22, 42, 0.72)'
+                          : 'rgba(48, 36, 62, 0.66)',
+                        boxShadow: isSel
+                          ? 'inset 0 0 0 2.5px #fef08a, inset 0 0 14px rgba(253,224,71,0.55)'
+                          : activeBooster === 'hammer'
+                            ? 'inset 0 0 0 1px rgba(251,146,60,0.45)'
+                            : undefined,
+                      }}
+                    >
+                      {/* Ô băng / kính bạc 1 lớp hoặc 2 lớp giống góc dưới phải ảnh */}
+                      {cell.ice > 0 && (
+                        <div
+                          className="pointer-events-none absolute inset-[2px] rounded-[4px]"
+                          style={{
+                            border:
+                              cell.ice === 2
+                                ? '2px solid rgba(255,255,255,0.95)'
+                                : '1.5px solid rgba(224,242,254,0.85)',
+                            background:
+                              cell.ice === 2
+                                ? 'linear-gradient(135deg, rgba(240,249,255,0.9) 0%, rgba(186,230,253,0.72) 48%, rgba(125,211,252,0.85) 100%)'
+                                : 'linear-gradient(135deg, rgba(224,242,254,0.62) 0%, rgba(148,163,184,0.45) 55%, rgba(203,213,225,0.62) 100%)',
+                            boxShadow:
+                              cell.ice === 2
+                                ? 'inset 0 0 8px rgba(255,255,255,0.95), 0 1px 4px rgba(0,0,0,0.3)'
+                                : 'inset 0 0 4px rgba(255,255,255,0.6)',
+                          }}
+                        >
+                          {cell.ice === 2 && (
+                            <svg viewBox="0 0 40 40" className="h-full w-full opacity-60">
+                              <path d="M4 36 L18 18 L24 22 L36 4" stroke="#ffffff" strokeWidth="1.5" fill="none" />
+                            </svg>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Lớp đá quý GPU translate3d siêu mượt */}
+            <div className="pointer-events-none absolute inset-0 z-10">
+              {activeGems.map(({ r, c, gem }) => {
+                const isSel = selected?.r === r && selected?.c === c;
+                const isHint = hintSet.has(`${r},${c}`);
+                const isLocked = board[r][c].locked;
+
+                return (
+                  <div
+                    key={gem.id}
+                    className="absolute left-0 top-0"
+                    style={{
+                      width: `${100 / BOARD_SIZE}%`,
+                      height: `${100 / BOARD_SIZE}%`,
+                      transform: `translate3d(${c * 100}%, ${r * 100}%, 0)`,
+                      transition: 'transform 190ms cubic-bezier(0.22, 1, 0.36, 1)',
+                    }}
+                  >
+                    <div
+                      className={`flex h-full w-full items-center justify-center p-[9%] transition-transform duration-150 ${
+                        gem.newlySpawned ? 'gem-drop' : ''
+                      } ${isHint ? 'gem-hint' : ''}`}
+                      style={{
+                        transform: gem.popping
+                          ? 'scale(1.22)'
+                          : isSel
+                            ? 'scale(1.12)'
+                            : 'scale(1)',
+                        opacity: gem.popping ? 0.3 : 1,
+                      }}
+                    >
+                      <GemSVG color={gem.color} special={gem.special} uid={`g-${gem.id}`} />
+
+                      {/* Khóa dây xích (Level 10+) */}
+                      {isLocked && (
+                        <svg
+                          viewBox="0 0 60 60"
+                          className="absolute inset-0 h-full w-full drop-shadow-[0_2px_3px_rgba(0,0,0,0.85)]"
+                        >
+                          <line x1="6" y1="6" x2="54" y2="54" stroke="#cbd5e1" strokeWidth="5.5" strokeLinecap="round" />
+                          <line x1="54" y1="6" x2="6" y2="54" stroke="#cbd5e1" strokeWidth="5.5" strokeLinecap="round" />
+                          <line x1="6" y1="6" x2="54" y2="54" stroke="#475569" strokeWidth="2.5" strokeDasharray="4 4" />
+                          <line x1="54" y1="6" x2="6" y2="54" stroke="#475569" strokeWidth="2.5" strokeDasharray="4 4" />
+                        </svg>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Canvas vẽ tia nổ, khói lửa vàng rực, mảnh ngọc & số điểm bay */}
+            <canvas
+              ref={canvasRef}
+              className="pointer-events-none absolute inset-[-18%] z-30 h-[136%] w-[136%]"
+            />
+          </div>
+        </div>
+
+        {/* ================= THANH TRỢ GIÚP & BẢN QUYỀN TÁC GIẢ ================= */}
+        <div className="flex flex-col items-center gap-1.5">
+          <div className="flex w-full items-center justify-center gap-2.5">
+            {(
+              [
+                { key: 'hammer', label: 'Búa đập', icon: 'M6 14l4-4 4 4-4 4-4-4zm7-7l5 5-2 2-5-5 2-2zM4 20l5-5' },
+                { key: 'shuffle', label: 'Đảo đá', icon: 'M4 7h11l-3-3m3 3l-3 3M20 17H9l3 3m-3-3l3-3' },
+                { key: 'hint', label: 'Gợi ý', icon: 'M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2h5c0-.8.4-1.5 1-2A6 6 0 0 0 12 3zm-2 16h4m-3 2h2' },
+              ] as Array<{ key: BoosterKey; label: string; icon: string }>
+            ).map((btn) => {
+              const isAct = activeBooster === btn.key;
+              return (
+                <button
+                  key={btn.key}
+                  type="button"
+                  onClick={() => void handleBoosterClick(btn.key)}
+                  className={`relative flex items-center gap-1.5 rounded-xl border-2 px-3 py-1.5 text-xs font-extrabold shadow-lg transition active:scale-95 ${
+                    isAct
+                      ? 'border-yellow-200 bg-gradient-to-b from-orange-500 to-amber-600 text-white ring-2 ring-yellow-300'
+                      : 'border-amber-300/70 bg-[#231932]/88 text-amber-100 hover:bg-[#322446]'
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-current" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d={btn.icon} />
+                  </svg>
+                  <span>{btn.label}</span>
+                  <span className="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-400 px-1 text-[10px] font-black text-slate-900">
+                    {boosters[btn.key]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 text-[11px] font-semibold tracking-wide text-amber-100/90 drop-shadow">
+            <span>Tác giả: Trần Phạm Thành</span>
+            <span className="opacity-50">•</span>
+            <span>Màn cao nhất: {formatLevelLabel(highestLevel)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* ================= MODAL TẠM DỪNG / CÀI ĐẶT / CHỌN MÀN VÔ CẤP ================= */}
+      {phase === 'paused' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xs rounded-2xl border-2 border-amber-300/85 bg-gradient-to-b from-[#2c1f3d] to-[#171122] p-5 text-center shadow-2xl">
+            <h2 className="text-xl font-black tracking-wide text-amber-300">
+              {showLevelPicker ? 'CHỌN MÀN VÔ CẤP' : `TẠM DỪNG • ${config.label}`}
+            </h2>
+
+            {showLevelPicker ? (
+              <div className="mt-4 space-y-3">
+                <p className="text-xs text-amber-100/80">
+                  Nhập bất kỳ số màn nào (1, 21, 50, 120, 999...) để chơi ngay:
+                </p>
+                <input
+                  type="number"
+                  min={1}
+                  value={jumpInput}
+                  onChange={(e) => setJumpInput(e.target.value)}
+                  className="w-full rounded-xl border border-amber-300/60 bg-black/40 px-3 py-2 text-center text-lg font-black text-white outline-none focus:border-amber-200"
+                />
+                <div className="grid grid-cols-3 gap-2">
+                  {[1, 10, 21, 30, 50, 100].map((lv) => (
+                    <button
+                      key={lv}
+                      type="button"
+                      onClick={() => startLevel(lv, false)}
+                      className="rounded-lg border border-amber-300/40 bg-amber-500/20 py-1.5 text-xs font-extrabold text-amber-100 hover:bg-amber-500/35"
+                    >
+                      Lv {lv} ({formatLevelLabel(lv)})
+                    </button>
+                  ))}
+                </div>
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowLevelPicker(false)}
+                    className="flex-1 rounded-xl border border-white/20 bg-white/10 py-2.5 text-sm font-bold text-white"
+                  >
+                    Quay lại
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = Math.max(1, parseInt(jumpInput, 10) || 1);
+                      startLevel(n, false);
+                    }}
+                    className="flex-1 rounded-xl bg-gradient-to-b from-amber-400 to-orange-500 py-2.5 text-sm font-black text-slate-950 shadow"
+                  >
+                    Vào màn
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setPhase('playing')}
+                  className="w-full rounded-xl bg-gradient-to-b from-sky-400 to-blue-600 py-2.5 text-sm font-black text-white shadow-lg active:scale-95"
+                >
+                  Tiếp tục chơi
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => startLevel(level, false)}
+                  className="w-full rounded-xl border border-amber-300/50 bg-amber-500/20 py-2 text-sm font-bold text-amber-100 active:scale-95"
+                >
+                  Chơi lại màn {config.label}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowLevelPicker(true)}
+                  className="w-full rounded-xl border border-amber-300/50 bg-amber-500/20 py-2 text-sm font-bold text-amber-100 active:scale-95"
+                >
+                  Chọn / Nhảy màn vô cấp
+                </button>
+
+                {/* Chuyển chế độ */}
+                <button
+                  type="button"
+                  onClick={() => setMode((m) => (m === 'moves' ? 'endless' : 'moves'))}
+                  className="w-full rounded-xl border border-white/20 bg-white/10 py-2 text-xs font-bold text-white"
+                >
+                  Chế độ: {mode === 'moves' ? 'Thử thách (Giới hạn lượt)' : 'Thư giãn (∞ Lượt đi)'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSoundOn((s) => !s)}
+                  className="w-full rounded-xl border border-white/20 bg-white/10 py-2 text-xs font-bold text-white"
+                >
+                  Âm thanh: {soundOn ? 'Bật' : 'Tắt'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBestScore(0);
+                    setHighestLevel(1);
+                    setBoosters({ hammer: 3, shuffle: 3, hint: 5 });
+                    startLevel(1, false);
+                  }}
+                  className="mt-1 text-[11px] font-semibold text-rose-300/90 hover:text-rose-200"
+                >
+                  Đặt lại dữ liệu lưu
+                </button>
+              </div>
+            )}
+
+            <p className="mt-4 border-t border-white/10 pt-2.5 text-[11px] font-semibold text-amber-200/80">
+              Tác giả: Trần Phạm Thành
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL QUA MÀN ================= */}
+      {phase === 'won' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xs rounded-2xl border-2 border-amber-300 bg-gradient-to-b from-[#3d2552] to-[#1a1026] p-5 text-center shadow-2xl">
+            <div className="text-3xl">🏆</div>
+            <h2 className="mt-1 text-2xl font-black text-amber-300">QUA MÀN {config.label}!</h2>
+            <p className="mt-1 text-xs text-amber-100/85">
+              Bạn nhận thêm <span className="font-bold text-yellow-300">+1 trợ giúp</span>
+            </p>
+            <div className="mt-3 rounded-xl bg-black/35 p-3">
+              <div className="text-xs font-bold text-amber-200/80">TỔNG ĐIỂM</div>
+              <div className="text-3xl font-black text-white">{score}</div>
+              <div className="mt-1 text-xs text-emerald-300">Kỷ lục: {bestScore}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => startLevel(level + 1, true)}
+              className="mt-4 w-full rounded-xl bg-gradient-to-b from-amber-300 to-orange-500 py-3 text-base font-black text-slate-950 shadow-lg active:scale-95"
+            >
+              Màn tiếp ({formatLevelLabel(level + 1)}) →
+            </button>
+            <p className="mt-3 text-[11px] font-semibold text-amber-200/75">
+              Tác giả: Trần Phạm Thành
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL HẾT LƯỢT ================= */}
+      {phase === 'lost' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xs rounded-2xl border-2 border-rose-300/85 bg-gradient-to-b from-[#3b1c2c] to-[#190d16] p-5 text-center shadow-2xl">
+            <h2 className="text-2xl font-black text-rose-300">HẾT LƯỢT ĐI</h2>
+            <p className="mt-1 text-xs text-rose-100/80">
+              Còn lại {iceRemaining} ô băng chưa phá ở màn {config.label}
+            </p>
+            <div className="mt-3 rounded-xl bg-black/35 p-3">
+              <div className="text-xs font-bold text-amber-200/80">ĐIỂM HIỆN TẠI</div>
+              <div className="text-2xl font-black text-white">{score}</div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMovesLeft(5);
+                  setPhase('playing');
+                  showToast('Đã cộng +5 lượt chơi tiếp!');
+                }}
+                className="w-full rounded-xl bg-gradient-to-b from-emerald-400 to-green-600 py-2.5 text-sm font-black text-white shadow active:scale-95"
+              >
+                +5 lượt chơi tiếp
+              </button>
+              <button
+                type="button"
+                onClick={() => startLevel(level, false)}
+                className="w-full rounded-xl border border-amber-300/60 bg-amber-500/20 py-2.5 text-sm font-bold text-amber-100 active:scale-95"
+              >
+                Chơi lại màn {config.label}
+              </button>
+            </div>
+            <p className="mt-3 text-[11px] font-semibold text-amber-200/75">
+              Tác giả: Trần Phạm Thành
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
